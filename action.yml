@@ -1,7 +1,8 @@
 name: "Create pull request"
 description: >
   Commits the modifications of already tracked files in the working tree to a
-  new branch, pushes it and opens a pull request. Idempotent: if a pull request
+  new branch through the GitHub API, so that GitHub signs the commit, and
+  opens a pull request. Idempotent: if a pull request
   for the branch is open, merged, or was opened by this account and then declined
   by somebody else, nothing happens. A pull request that was opened by a
   different account, or that this account closed itself (to replace it), does
@@ -53,20 +54,19 @@ inputs:
     required: false
     default: "github-actions[bot]"
     description: >
-      Login of the account the commit is attributed to, e.g. the login of a
-      bot account (or `<app-slug>[bot]` for a GitHub App). It should be the
-      account `github-token` belongs to: when the token's own login cannot be
-      determined (GITHUB_TOKEN, GitHub App tokens), it is used to recognise
-      pull requests opened or closed by this action.
+      Login of the account `github-token` belongs to, e.g. `<app-slug>[bot]`
+      for a GitHub App. It is only used when the token's own login cannot be
+      determined (GITHUB_TOKEN, GitHub App tokens), to recognise pull requests
+      opened or closed by this action. The commit itself is always authored by
+      the account of the token.
 
   commit-user-id:
     required: false
-    default: "41898282"
+    default: ""
     description: >
-      Numeric user ID of that account (the default is the ID of github-actions[bot]
-      on github.com). Look it up with: gh api users/<login> --jq .id
-      (for an app: gh api "users/<app-slug>[bot]" --jq .id). It is used to build the
-      commit email <id>+<login>@users.noreply.github.com, which links the commit to the account.
+      No longer used: the commit is created through the GitHub API and
+      authored by the account of the token. Kept so that existing workflows do
+      not break.
 
 outputs:
   created:
@@ -85,7 +85,6 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         GH_REPO: ${{ github.repository }}
-        SERVER_URL: ${{ github.server_url }}
         BRANCH: ${{ inputs.branch }}
         TITLE: ${{ inputs.title }}
         BODY: ${{ inputs.body }}
@@ -93,7 +92,6 @@ runs:
         BASE_BRANCH: ${{ inputs.base-branch }}
         LABELS: ${{ inputs.labels }}
         COMMIT_USER_NAME: ${{ inputs.commit-user-name }}
-        COMMIT_USER_ID: ${{ inputs.commit-user-id }}
       run: |
         set -u
         branch="${BRANCH}"
@@ -116,7 +114,7 @@ runs:
           } >> "${GITHUB_OUTPUT}"
           if [[ ${rc} -ne 0 && ${pushed} -eq 1 && ${created} -eq 0 ]]; then
             echo "::warning::Removing branch ${branch} because the pull request could not be created"
-            git push --quiet origin --delete "${branch}" || true
+            gh api -X DELETE "repos/${GH_REPO}/git/refs/heads/${branch}" --silent || true
           fi
           exit "${rc}"
         }
@@ -130,21 +128,6 @@ runs:
           echo "::error::'commit-user-name' is not a valid GitHub login"
           exit 1
         fi
-        if [[ ! "${COMMIT_USER_ID}" =~ ^[0-9]+$ ]]; then
-          echo "::error::'commit-user-id' must be a number"
-          exit 1
-        fi
-        author_email="${COMMIT_USER_ID}+${COMMIT_USER_NAME}@users.noreply.github.com"
-
-        # The checkout does not persist credentials, so authenticate git with a
-        # credential helper that reads the token from the environment when git
-        # asks for it. The token never appears in a command line, a URL or the log.
-        export GIT_TERMINAL_PROMPT=0
-        export GIT_CONFIG_COUNT=2
-        export GIT_CONFIG_KEY_0="credential.${SERVER_URL}.helper"
-        export GIT_CONFIG_VALUE_0=""
-        export GIT_CONFIG_KEY_1="credential.${SERVER_URL}.helper"
-        export GIT_CONFIG_VALUE_1='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f'
 
         # Login of the account that authors the pull request: the owner of the
         # token if it can be determined (personal access tokens), otherwise the
@@ -186,11 +169,18 @@ runs:
         # blocks a new one. If the branch itself exists it is a leftover of an
         # earlier run or the branch of a pull request declined by another account,
         # and may be based on an old commit, so it is rebuilt from the current
-        # checkout and replaced. ls-remote also fails loudly on
-        # an authentication problem instead of silently looking like "no branch".
-        old_sha="$(git ls-remote --heads origin "refs/heads/${branch}" | cut -f1)"
+        # checkout and replaced. Any error other than "not found" stops the run
+        # instead of silently looking like "no branch".
+        ref_file="$(mktemp)"
+        if gh api "repos/${GH_REPO}/git/ref/heads/${branch}" > "${ref_file}" 2> "${ref_file}.err"; then
+          old_sha="$(jq -r '.object.sha' "${ref_file}")"
+        elif grep -q 'HTTP 404' "${ref_file}.err"; then
+          old_sha=""
+        else
+          cat "${ref_file}.err" >&2
+          exit 1
+        fi
 
-        git checkout --quiet -B "${branch}"
         # Only files that already exist are modified, so no untracked file can slip in.
         git add --update -- .
         if git diff --cached --quiet; then
@@ -198,17 +188,66 @@ runs:
           exit 0
         fi
 
-        git -c user.name="${COMMIT_USER_NAME}" \
-            -c user.email="${author_email}" \
-            commit --quiet -m "${commit_message}"
+        # The commit is created with the GitHub API instead of git, so that
+        # GitHub signs it: commits made through the API with GITHUB_TOKEN or a
+        # GitHub App token show as "Verified". (With a personal access token
+        # the commit is created the same way, but GitHub does not sign it.)
+        # The commit sits on top of the checked out commit, which must exist on
+        # GitHub, and contains the staged changes: a blob per modified file and
+        # a deletion per removed file.
+        base_sha="$(git rev-parse HEAD)"
+        base_tree="$(gh api "repos/${GH_REPO}/git/commits/${base_sha}" --jq '.tree.sha')"
+        work="$(mktemp -d)"
+        entries="${work}/entries.jsonl"
+        : > "${entries}"
+        while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+          if [[ "${status}" == "D" ]]; then
+            jq -cn --arg path "${path}" '{path: $path, mode: "100644", type: "blob", sha: null}' >> "${entries}"
+            continue
+          fi
+          # Mode and blob of the staged version (stage 0), e.g. "100644 <sha> 0<TAB>path".
+          read -r mode blob _ < <(git ls-files --stage -- ":(literal)${path}")
+          if [[ "${mode}" == "160000" ]]; then
+            echo "::error::Changing a submodule is not supported (${path})"
+            exit 1
+          fi
+          git cat-file blob "${blob}" | base64 | tr -d '\n' > "${work}/content"
+          jq -n --rawfile content "${work}/content" '{content: $content, encoding: "base64"}' > "${work}/blob.json"
+          new_blob="$(gh api "repos/${GH_REPO}/git/blobs" --input "${work}/blob.json" --jq '.sha')"
+          if [[ "${new_blob}" != "${blob}" ]]; then
+            echo "::error::GitHub stored ${path} with a different hash than git"
+            exit 1
+          fi
+          jq -cn --arg path "${path}" --arg mode "${mode}" --arg sha "${blob}" \
+            '{path: $path, mode: $mode, type: "blob", sha: $sha}' >> "${entries}"
+        done < <(git diff --cached --name-status --no-renames -z HEAD)
+
+        jq -s --arg base "${base_tree}" '{base_tree: $base, tree: .}' "${entries}" > "${work}/tree.json"
+        tree="$(gh api "repos/${GH_REPO}/git/trees" --input "${work}/tree.json" --jq '.sha')"
+
+        # No author or committer: GitHub then uses the account of the token and signs the commit.
+        jq -n --arg message "${commit_message}" --arg tree "${tree}" --arg parent "${base_sha}" \
+          '{message: $message, tree: $tree, parents: [$parent]}' > "${work}/commit.json"
+        commit_sha="$(gh api "repos/${GH_REPO}/git/commits" --input "${work}/commit.json" --jq '.sha')"
+        verified="$(gh api "repos/${GH_REPO}/git/commits/${commit_sha}" --jq '.verification.verified')"
+        echo "Created commit ${commit_sha} (signature verified: ${verified})"
 
         if [[ -n "${old_sha}" ]]; then
           echo "Branch ${branch} exists without a pull request (leftover of an earlier run), replacing it"
-          # --force-with-lease: only overwrite the exact commit seen above, so a
-          # push from somebody else in the meantime is never clobbered.
-          git push --quiet --force-with-lease="refs/heads/${branch}:${old_sha}" origin "HEAD:refs/heads/${branch}"
+          # The API has no compare-and-swap: check that the branch has not moved
+          # since it was looked up above, so a push from somebody else in the
+          # meantime is not clobbered.
+          current_sha="$(gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --jq '.object.sha')"
+          if [[ "${current_sha}" != "${old_sha}" ]]; then
+            echo "::error::Branch ${branch} changed while this run was working, not replacing it"
+            exit 1
+          fi
+          gh api -X PATCH "repos/${GH_REPO}/git/refs/heads/${branch}" \
+            -f sha="${commit_sha}" -F force=true --silent
         else
-          git push --quiet origin "HEAD:refs/heads/${branch}"
+          # Fails if the branch was created in the meantime.
+          gh api "repos/${GH_REPO}/git/refs" \
+            -f ref="refs/heads/${branch}" -f sha="${commit_sha}" --silent
         fi
         pushed=1
 

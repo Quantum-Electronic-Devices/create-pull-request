@@ -1,8 +1,8 @@
 # Create pull request
 
 A composite GitHub Action that commits the changes made to tracked files in the
-working tree to a new branch, pushes it and opens a pull request. It uses only
-`git` and the `gh` CLI that are preinstalled on GitHub-hosted runners.
+working tree to a new branch and opens a pull request. It uses only `git`, `jq`
+and the `gh` CLI that are preinstalled on GitHub-hosted runners.
 
 ## Behaviour
 
@@ -14,15 +14,24 @@ working tree to a new branch, pushes it and opens a pull request. It uses only
   New, untracked files are never added.
 - **No changes, no PR.** If the working tree has no changes to tracked files,
   the action logs a warning and exits successfully.
+- **Signed commits.** The commit is created through the GitHub API instead of
+  `git commit` and `git push`. With `GITHUB_TOKEN` or a GitHub App token GitHub
+  signs it, so it shows as **Verified**, and it is authored by the account of
+  the token (e.g. `github-actions[bot]`). With a personal access token the
+  commit is authored by that user but not signed. The commit's parent is the
+  checked out commit, which must therefore exist on GitHub.
 - **Leftover branches are replaced.** If the branch exists but has no pull
   request (for example from a half-finished earlier run), it is rebuilt from the
-  current checkout and force-pushed with `--force-with-lease`, so a push by
-  someone else in the meantime is never overwritten.
+  current checkout. Just before it is replaced, the action checks that the
+  branch has not moved since it was first looked up, so a push by someone else
+  in the meantime is not overwritten.
 - **Clean failure.** If the branch was pushed but the pull request could not be
   created, the branch is deleted again.
-- **Token handling.** The token is supplied to git through a credential helper
-  that reads it from the environment. It never appears in a command line, a URL
-  or the log.
+- **Token handling.** The token is only used by the `gh` CLI, which reads it
+  from the environment. It never appears in a command line, a URL or the log,
+  and git needs no credentials.
+- **Submodules.** Changes to submodule pointers are not supported and stop the
+  run with an error.
 - **Labels are best effort.** A label that cannot be added (for example because
   it does not exist) only produces a warning and does not undo the pull request.
 
@@ -55,8 +64,8 @@ The calling job must:
 | `commit-message` | no | the title | Commit message. |
 | `base-branch` | no | `github.ref_name` | Branch the pull request targets. |
 | `labels` | no | `""` | Comma-separated labels to add. |
-| `commit-user-name` | no | `github-actions[bot]` | Login of the account the commit is attributed to (`<app-slug>[bot]` for a GitHub App). |
-| `commit-user-id` | no | `41898282` | Numeric user ID of that account. The default is the ID of `github-actions[bot]` on github.com. Look it up with `gh api users/<login> --jq .id` (for an app: `gh api "users/<app-slug>[bot]" --jq .id`). It is used to build the commit email `<id>+<login>@users.noreply.github.com`, which links the commit to the account. |
+| `commit-user-name` | no | `github-actions[bot]` | Login of the account `github-token` belongs to (`<app-slug>[bot]` for a GitHub App). Only used to recognise pull requests opened or closed by this action when the token's own login cannot be determined (`GITHUB_TOKEN`, GitHub App tokens). The commit is always authored by the token's account. |
+| `commit-user-id` | no | `""` | No longer used, since the commit is authored by the token's account. Kept so that existing workflows do not break. |
 
 ## Outputs
 
@@ -113,5 +122,6 @@ workflow runs in the same repository as the action.
 - Pull requests created with the default `GITHUB_TOKEN` do not trigger other
   workflows (for example your CI checks). To have checks run on the pull
   request, pass a personal access token or a GitHub App token as `github-token`.
-- If you use a GitHub App token, set `commit-user-name` to `<app-slug>[bot]` and
-  `commit-user-id` to that bot's user ID so commits are attributed to the app.
+- If you use a GitHub App token, set `commit-user-name` to `<app-slug>[bot]`, so
+  that the action recognises the pull requests it opened. The commit is
+  attributed to the app and signed by GitHub automatically.
