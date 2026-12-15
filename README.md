@@ -76,7 +76,7 @@ The calling job must:
 | `github-token` | yes | | Token that can push the branch and create, edit and close pull requests in this repository. |
 | `branch` | yes | | The one branch the pull request is made from; the same on every run. Overwritten on every change. Validated against `^[A-Za-z0-9][A-Za-z0-9._/+-]*$` and `git check-ref-format`. |
 | `title` | yes | | Title of the pull request. Updated on every change. |
-| `body` | no | `""` | Body of the pull request. A diff of the changed lines is appended. Updated on every change. |
+| `body` | no | `""` | Body of the pull request. The changed lines of each file are appended, under the name of the file. Updated on every change. |
 | `files` | no | all tracked changes | Files to commit, one per line. |
 | `commit-message` | no | the title | Commit message. |
 | `base-branch` | no | `github.ref_name` | Branch the pull request targets. |
