@@ -60,8 +60,11 @@ export GIT_CONFIG_VALUE_1='!f() { echo username=x-access-token; echo "password=$
 
 # The account the pull requests belong to: the owner of the token if it can be determined (personal access tokens),
 # otherwise the commit user (GITHUB_TOKEN, GitHub App tokens).
-me="$(gh api user --jq '.login' 2>/dev/null || true)"
-[[ -n "${me}" ]] || me="${COMMIT_USER_NAME}"
+# GitHub App installation tokens get 403 from /user. On an HTTP error gh prints the error body to stdout, so its
+# output is used only if the call succeeded.
+if ! me="$(gh api user --jq '.login' 2>/dev/null)" || [[ -z "${me}" ]]; then
+  me="${COMMIT_USER_NAME}"
+fi
 
 # Pull requests from the branch, newest first. Assigned separately so that an API failure stops the run.
 pulls="$(gh api -X GET "repos/${GH_REPO}/pulls" \
