@@ -19,6 +19,10 @@ that are preinstalled on GitHub-hosted runners.
   (the base branch already has them), the open pull request is closed with a
   comment and its branch deleted. Run the action on every check, not only when
   there is an update, so that it can do this.
+- **No pull request for a result the base branch already has.** Just before
+  pushing, the newest commit of the base branch is checked as well. If it got
+  the result while the run was working (e.g. the previous pull request was
+  merged meanwhile), nothing is pushed and no pull request is opened.
 - **Declined results are not offered again.** If somebody else closed the last
   pull request without merging it, the same change is not proposed again; a
   different change opens a new pull request.

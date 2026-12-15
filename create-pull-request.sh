@@ -96,7 +96,8 @@ if [[ ${#files[@]} -gt 0 ]]; then
 else
   git add --update -- .
 fi
-if git diff --cached --quiet; then
+# Ends the run when the base branch already has the result.
+nothing_to_change() {
   echo "Nothing to change on ${BASE_BRANCH}." >> "${GITHUB_STEP_SUMMARY}"
   if [[ -n "${open_number}" ]]; then
     # E.g. the same change was merged another way: the open pull request is obsolete.
@@ -109,6 +110,9 @@ if git diff --cached --quiet; then
     echo "Nothing to change on ${BASE_BRANCH}"
   fi
   exit 0
+}
+if git diff --cached --quiet; then
+  nothing_to_change
 fi
 
 mapfile -t staged < <(git diff --cached --name-only)
@@ -179,6 +183,13 @@ elif [[ -n "${last_closed_number}" && "${last_closed_author,,}" == "${me,,}" ]];
       exit 0
     fi
   fi
+fi
+
+# The base branch may have moved on since the checkout, e.g. the previous pull request of this action was merged while
+# this run was working. If its newest commit already has the result, a pull request would change nothing.
+git fetch --quiet --no-tags --depth=1 origin "refs/heads/${BASE_BRANCH}"
+if [[ "$(blobs_of FETCH_HEAD "${staged[@]}")" == "$(staged_blobs_of "${staged[@]}")" ]]; then
+  nothing_to_change
 fi
 
 git checkout --quiet -B "${BRANCH}"
