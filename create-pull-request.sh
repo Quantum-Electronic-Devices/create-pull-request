@@ -108,14 +108,20 @@ if git diff --cached --quiet; then
   exit 0
 fi
 
-# The changed lines, for the log, the step summary and the pull request.
-changes="$(git diff --cached --unified=0 | grep -E '^[+-][^+-]' | sed -E 's/[[:space:]]*\\$//' || true)"
-# shellcheck disable=SC2016 # literal backticks of a Markdown code block
-summary="$(printf '```diff\n%s\n```\n' "${changes}")"
-echo "${summary}" >> "${GITHUB_STEP_SUMMARY}"
-echo "${changes}"
-
 mapfile -t staged < <(git diff --cached --name-only)
+
+# The changed lines of each file, for the log, the step summary and the pull request.
+summary=""
+for file in "${staged[@]}"; do
+  changes="$(git diff --cached --unified=0 -- "${file}" | grep -E '^[+-][^+-]' | sed -E 's/[[:space:]]*\\$//' || true)"
+  [[ -n "${changes}" ]] || changes="(no changed lines to show)"
+  # shellcheck disable=SC2016 # literal backticks of Markdown code
+  summary+="$(printf '### `%s`\n\n```diff\n%s\n```' "${file}" "${changes}")"$'\n\n'
+  printf '%s\n%s\n' "${file}" "${changes}"
+done
+summary="${summary%$'\n'}"
+echo "${summary}" >> "${GITHUB_STEP_SUMMARY}"
+
 # Content of the given paths in a commit, as blob ids ("missing" for a path the commit does not have).
 blobs_of() {
   local commit="$1" path
